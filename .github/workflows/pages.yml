@@ -5,21 +5,17 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-
 concurrency:
   group: pages
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact_id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -29,8 +25,75 @@ jobs:
           mkdir "$RUNNER_TEMP/site"
           cp index.html "$RUNNER_TEMP/site/index.html"
       - uses: actions/upload-pages-artifact@v5
+        id: upload
         with:
           path: ${{ runner.temp }}/site
-      - name: ページを公開
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: アップロードしたファイルのIDで公開を開始
         id: deploy
-        uses: actions/deploy-pages@v5
+        uses: actions/github-script@v9
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+        with:
+          script: |
+            const artifactId = Number(process.env.ARTIFACT_ID)
+            if (!Number.isSafeInteger(artifactId) || artifactId <= 0) {
+              throw new Error('公開用ファイルのIDを取得できませんでした。')
+            }
+            const { data } = await github.request('POST /repos/{owner}/{repo}/pages/deployments', {
+              ...context.repo,
+              artifact_id: artifactId,
+              pages_build_version: context.sha,
+              oidc_token: await core.getIDToken()
+            })
+            core.setOutput('deployment_id', data.id || context.sha)
+            core.setOutput('page_url', data.page_url)
+            core.info(`ファイルID ${artifactId} の公開を受け付けました。`)
+
+      - name: 公開が完了するまで確認
+        id: wait
+        uses: actions/github-script@v9
+        env:
+          DEPLOYMENT_ID: ${{ steps.deploy.outputs.deployment_id }}
+        with:
+          script: |
+            const params = { ...context.repo, pages_deployment_id: process.env.DEPLOYMENT_ID }
+            const failed = ['deployment_failed', 'deployment_content_failed', 'deployment_cancelled', 'deployment_lost']
+            const deadline = Date.now() + 10 * 60_000
+            while (Date.now() < deadline) {
+              try {
+                const { data } = await github.request('GET /repos/{owner}/{repo}/pages/deployments/{pages_deployment_id}', params)
+                if (data.status === 'succeed') {
+                  core.info('ページの公開が完了しました。')
+                  return
+                }
+                if (failed.includes(data.status)) {
+                  core.setFailed(`ページの公開に失敗しました（${data.status}）。`)
+                  return
+                }
+              } catch (error) {
+                if (![404, 429, 500, 502, 503, 504].includes(error.status)) throw error
+                core.info(`公開状況を再確認します（HTTP ${error.status}）。`)
+              }
+              await new Promise(resolve => setTimeout(resolve, 5000))
+            }
+            core.setOutput('timed_out', 'true')
+            core.setFailed('10分以内に公開の完了を確認できませんでした。')
+
+      - name: 中断した公開を取り消す
+        if: ${{ (cancelled() || steps.wait.outputs.timed_out == 'true') && steps.deploy.outputs.deployment_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOYMENT_ID: ${{ steps.deploy.outputs.deployment_id }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/pages/deployments/$DEPLOYMENT_ID/cancel" --silent
